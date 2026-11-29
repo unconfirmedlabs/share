@@ -3,76 +3,122 @@
 
 module share::share;
 
-use std::{ascii, string::String, type_name};
-use sui::{balance::Balance, coin::TreasuryCap, coin_registry::Currency};
+use sui::{derived_object::{Self, claim}, event::emit};
 
 // === Errors ===
 
-const EInvalidType: u64 = 0;
-const EMetadataNotLocked: u64 = 1;
-const ERegulatedCurrency: u64 = 2;
-const EInvalidDecimals: u64 = 3;
-const EInvalidName: u64 = 4;
-const EInvalidSymbol: u64 = 5;
-const EInvalidDescription: u64 = 6;
-const EInvalidIconUrl: u64 = 7;
-const ETreasuryMismatch: u64 = 8;
-const ENotZeroSupply: u64 = 9;
-const EZeroSupply: u64 = 10;
-const ESupplyAlreadySet: u64 = 11;
+const ENotEnough: u64 = 0;
+const EIssuanceMismatch: u64 = 1;
+const ENonZero: u64 = 2;
+const EZeroSupply: u64 = 3;
+
+// === Structs ===
+
+public struct Issuance has key {
+    id: UID,
+    parent_id: ID,
+    supply: u64,
+    decimals: u8,
+}
+
+public struct Share has store {
+    issuance_id: ID,
+    value: u64,
+}
+
+public struct IssuanceKey() has copy, drop, store;
+
+// === Events ===
+
+public struct IssuanceCreatedEvent has copy, drop {
+    issuance_id: ID,
+    parent_id: ID,
+    supply: u64,
+    decimals: u8,
+}
+
+// === Method Aliases ===
+
+public use fun freeze_issuance as Issuance.freeze;
+public use fun issuance_parent_id as Issuance.parent_id;
+public use fun issuance_supply as Issuance.supply;
+public use fun issuance_decimals as Issuance.decimals;
 
 // === Public Functions ===
 
-public fun mint<Share: key>(
-    currency: &mut Currency<Share>,
-    mut treasury_cap: TreasuryCap<Share>,
-    module_name: vector<u8>,
-    datatype_name: vector<u8>,
-    decimals: u8,
-    symbol: String,
-    name: String,
-    description: String,
-    icon_url: String,
-    supply: u64,
-): Balance<Share> {
+public fun new(parent: &mut UID, supply: u64, decimals: u8): (Issuance, Share) {
     assert!(supply > 0, EZeroSupply);
-    assert!(is_type<Share>(module_name, datatype_name), EInvalidType);
-    assert!(currency.is_metadata_cap_deleted(), EMetadataNotLocked);
-    assert!(!currency.is_regulated(), ERegulatedCurrency);
-    assert!(currency.decimals() == decimals, EInvalidDecimals);
-    assert!(currency.name() == name, EInvalidName);
-    assert!(currency.symbol() == symbol, EInvalidSymbol);
-    assert!(currency.description() == description, EInvalidDescription);
-    assert!(currency.icon_url() == icon_url, EInvalidIconUrl);
-    assert!(currency.total_supply().is_none(), ESupplyAlreadySet);
-    assert!(
-        currency.treasury_cap_id() == option::some(object::id(&treasury_cap)),
-        ETreasuryMismatch,
-    );
-    assert!(treasury_cap.total_supply() == 0, ENotZeroSupply);
-    let shares = treasury_cap.mint_balance(supply);
-    currency.make_supply_fixed(treasury_cap);
-    shares
+    let issuance = Issuance {
+        id: claim(parent, IssuanceKey()),
+        parent_id: parent.to_inner(),
+        supply,
+        decimals,
+    };
+    let issuance_id = object::id(&issuance);
+    emit(IssuanceCreatedEvent {
+        issuance_id,
+        parent_id: issuance.parent_id,
+        supply,
+        decimals,
+    });
+    (issuance, Share { issuance_id, value: supply })
 }
 
-// === Private Functions ===
+public fun freeze_issuance(issuance: Issuance) {
+    transfer::freeze_object(issuance);
+}
 
-fun is_type<Share: key>(module_name: vector<u8>, datatype_name: vector<u8>): bool {
-    let type_name = type_name::with_defining_ids<Share>();
-    let mut expected = type_name.address_string().into_bytes();
-    expected.append(b"::");
-    expected.append(module_name);
-    expected.append(b"::");
-    expected.append(datatype_name);
-    type_name.as_string() == &ascii::string(expected)
+public fun zero(issuance: &Issuance): Share {
+    Share { issuance_id: object::id(issuance), value: 0 }
+}
+
+public fun join(self: &mut Share, share: Share): u64 {
+    let Share { issuance_id, value } = share;
+    assert!(self.issuance_id == issuance_id, EIssuanceMismatch);
+    self.value = self.value + value;
+    self.value
+}
+
+public fun split(self: &mut Share, amount: u64): Share {
+    assert!(self.value >= amount, ENotEnough);
+    self.value = self.value - amount;
+    Share { issuance_id: self.issuance_id, value: amount }
+}
+
+public fun destroy_zero(self: Share) {
+    let Share { issuance_id: _, value } = self;
+    assert!(value == 0, ENonZero);
+}
+
+// === View Functions ===
+
+public fun derive_address(parent_id: ID): address {
+    derived_object::derive_address(parent_id, IssuanceKey())
+}
+
+public fun issuance_parent_id(issuance: &Issuance): ID {
+    issuance.parent_id
+}
+
+public fun issuance_supply(issuance: &Issuance): u64 {
+    issuance.supply
+}
+
+public fun issuance_decimals(issuance: &Issuance): u8 {
+    issuance.decimals
+}
+
+public fun issuance_id(self: &Share): ID {
+    self.issuance_id
+}
+
+public fun value(self: &Share): u64 {
+    self.value
 }
 
 // === Test Functions ===
 
 #[test_only]
-public fun is_type_for_testing<Share: key>(
-    module_name: vector<u8>,
-    datatype_name: vector<u8>,
-): bool {
-    is_type<Share>(module_name, datatype_name)
+public fun issuance_created_fields_for_testing(event: &IssuanceCreatedEvent): (ID, ID, u64, u8) {
+    (event.issuance_id, event.parent_id, event.supply, event.decimals)
 }

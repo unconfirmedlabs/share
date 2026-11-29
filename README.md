@@ -1,82 +1,70 @@
 # share
 
-Canonical fixed-supply share coins for Sui Move.
+Native, fixed-supply, ID-bound shares scoped to a parent Sui object. One `Issuance` is derived permanently per parent under `IssuanceKey()`, and `Share` values hold linear units of that issuance without requiring a per-asset coin type or package publish. The package is parent-agnostic and has no dependencies beyond the Sui framework.
 
-A share coin is an ordinary `Coin<Share>` whose type, metadata and supply are pinned
-by the protocol that uses it. `mint` checks a freshly registered currency against
-the protocol's expected values, mints the whole supply and fixes it. Coins minted
-with the same values are identical apart from their package address. `miso_music` uses
-this for composition and recording shares, and treats a work object as proof that
-its coin passed `mint`.
+## What it stores
 
-## Usage
+- **`Issuance`** (`key`): derived from `parent: &mut UID` under `IssuanceKey()`. Stores `parent_id: ID`, `supply: u64`, and `decimals: u8`. Permanent: no deletion path and no `uid_mut` are exposed, so a parent has at most one issuance ever. Frozen via `freeze_issuance` (`issuance.freeze()`).
+- **`Share`** (`store`): stores `issuance_id: ID` and `value: u64`. Has no `key`, `copy`, or `drop`; holders store shares inside an application container (for example a stake object).
+- **`IssuanceKey()`** (`copy, drop, store`): package-private derivation key claiming the parent's single issuance slot.
 
-```move
-let shares: Balance<Share> = share::mint(
-    &mut currency,
-    treasury_cap,
-    b"composition_share",             // module
-    b"CompositionShare",              // datatype
-    6,                                // decimals
-    b"CSHARE".to_string(),            // symbol
-    b"Composition Share".to_string(), // name
-    b"".to_string(),                  // description
-    b"".to_string(),                  // icon URL
-    100_000_000_000_000,              // supply in base units
-);
-```
+## API
 
-## Guarantees
+### Public functions
 
-`mint<Share: key>` aborts unless, in this order:
+| Function | Description | Aborts |
+|---|---|---|
+| `new(parent, supply, decimals)` | Claims `IssuanceKey()` on `parent`, emits `IssuanceCreatedEvent`, and returns `(Issuance, Share)` with the full `supply`. | `EZeroSupply`, `derived_object::EObjectAlreadyExists` |
+| `freeze_issuance(issuance)` | Freezes `Issuance` (`issuance.freeze()`). | — |
+| `zero(issuance)` | Returns a zero-value `Share` bound to `issuance`. | — |
+| `join(self, share)` | Merges `share` into `self` and returns the new total. | `EIssuanceMismatch` |
+| `split(self, amount)` | Splits `amount` units off `self` into a new `Share`. | `ENotEnough` |
+| `destroy_zero(self)` | Consumes a zero-value `Share`. | `ENonZero` |
 
-| Check | Error |
+### Views
+
+| Function | Returns |
 |---|---|
-| The supply is positive | `EZeroSupply` |
-| `Share` is exactly `<package>::<module>::<datatype>` (no type arguments when `<datatype>` contains no `<`) | `EInvalidType` |
-| The metadata cap is deleted | `EMetadataNotLocked` |
-| The currency is unregulated | `ERegulatedCurrency` |
-| Decimals, name, symbol, description and icon URL equal the expected values | `EInvalidDecimals` … `EInvalidIconUrl` |
-| The currency's supply is not yet fixed or burn-only | `ESupplyAlreadySet` |
-| The treasury cap is the one recorded on the currency | `ETreasuryMismatch` |
-| Nothing is minted | `ENotZeroSupply` |
+| `derive_address(parent_id)` | Deterministic `address` of the parent's `Issuance` (`derived_object::derive_address`). |
+| `issuance_parent_id(issuance)` (`issuance.parent_id()`) | `ID` of the parent object. |
+| `issuance_supply(issuance)` (`issuance.supply()`) | Total fixed supply in base units (`u64`). |
+| `issuance_decimals(issuance)` (`issuance.decimals()`) | Display precision (`u8`). |
+| `issuance_id(self)` | `ID` of the share's `Issuance`. |
+| `value(self)` | Unit balance held by `self` (`u64`). |
 
-`mint` then mints the supply and consumes the treasury cap with
-`coin_registry::make_supply_fixed`, so the currency can be minted only once and
-its supply never changes. Minting then burning back to zero beforehand is
-harmless: nothing is outstanding.
+## Events
 
-The `key` bound excludes legacy coins. Legacy constructors need a one-time
-witness, which has only `drop`, so every accepted currency came from
-`coin_registry::new_currency` and its regulation status is never `Unknown`. A
-legacy regulated currency, migrated and with its treasury cap recorded, would
-otherwise pass every other check while its deny cap stays live.
+| Event | When | Payload |
+|---|---|---|
+| `IssuanceCreatedEvent` | `new` claims a parent's issuance | `issuance_id: ID`, `parent_id: ID`, `supply: u64`, `decimals: u8` |
 
-The caller of `mint` receives the full supply, so issuers should keep the
-treasury cap until they mint.
+## Errors
 
-## Creating a conforming currency
+| Code | Constant | Condition |
+|---|---|---|
+| 0 | `ENotEnough` | `split` requested more than `self.value`. |
+| 1 | `EIssuanceMismatch` | `join` received a `Share` from another `Issuance` (including zero values). |
+| 2 | `ENonZero` | `destroy_zero` received a non-zero `Share`. |
+| 3 | `EZeroSupply` | `new` called with `supply == 0`. |
+| — | `sui::derived_object::EObjectAlreadyExists` | `new` called on a parent that already claimed an issuance. |
 
-`coin_registry::new_currency<Share>` must be called from `Share`'s own module, so each
-share type lives in a small package of its own. Register the currency with the
-expected metadata, delete the metadata cap (`finalize_and_delete_metadata_cap`)
-and pass the treasury cap to the protocol that calls `mint`.
+## Dependencies
 
-## Framework assumptions
+None beyond the implicit `std` and `sui` framework packages.
 
-Re-verify on framework changes: `new_currency` can only be called from `Share`'s
-module and once per type; one-time witnesses have only `drop`. The
-`ETreasuryMismatch` check is defense in depth: for `Share: key` only one
-`TreasuryCap<Share>` can exist (`coin::new_treasury_cap` is package-only and the
-legacy constructors need `Share: drop`), so it guards against future framework
-changes. `ESupplyAlreadySet` is defense in depth for the same reason: a fixed
-or burn-only supply has consumed the only treasury cap.
+## Integrator notes
 
-## Build and test
+- **One issuance per parent, ever.** `new` claims `IssuanceKey()` on the parent's `UID` via `derived_object::claim`. Because `Issuance` exposes neither deletion nor `uid_mut`, the slot can never be released or re-claimed.
+- **Fixed supply and conservation.** `Share` values come only from `new` (the entire supply), `zero` (0), and `split`. `Share` has only `store`; no mint, burn, or clawback path exists, and `split` / `join` conserve total value.
+- **Frozen `Issuance`.** `new` returns `Issuance` unshared so the creating PTB can pass `&Issuance` into downstream constructors (such as pool creation) before calling `issuance.freeze()`. Once frozen, `&Issuance` reads bypass consensus.
+- **Parent authorization.** `new` takes `&mut UID` directly; authorization is the parent module's responsibility. Using a shared identity object with a cap-gated `uid_mut` (such as `miso_music`'s `Composition` or `Recording`) is safe because only the cap holder can produce `&mut UID`, and downstream economic packages verify canonical `parent_id`, `supply`, and `decimals` before accepting an issuance. A cap holder who invokes `share::new` directly with non-canonical terms permanently occupies that parent's slot, so buyers of an admin cap should verify the object at `derive_address(parent_id)` before accepting custody.
+- **Tokenization compatibility.** `unconfirmedlabs/tokenization` remains archived. Its `tokenization.move` module compiles unchanged against this restored API (`Issuance`, `Share`, `issuance.decimals()`, `join`, `split`); `tokenization::initialize` takes `&Issuance`, which works with frozen `Issuance` objects.
+- **Build and test:**
 
 ```sh
-sui move build
-sui move test
+sui move build -e testnet --lint --warnings-are-errors
+sui move build -e mainnet --lint --warnings-are-errors
+sui move test --coverage
 ```
 
 Licensed under Apache-2.0.

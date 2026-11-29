@@ -4,355 +4,217 @@
 #[test_only]
 module share::share_tests;
 
-use share::{fixture::{Self, Fixture, Generic}, other_fixture, share};
-use std::{string::String, unit_test::{assert_eq, destroy}};
-use sui::{balance::Balance, coin::TreasuryCap, coin_registry::{CoinRegistry, Currency}};
+use share::share::{Self, Issuance, IssuanceCreatedEvent, Share};
+use std::{u64, unit_test::{assert_eq, destroy}};
+use sui::{derived_object, event, test_scenario as ts};
 
 const SUPPLY: u64 = 100_000_000_000_000;
-const ICON_URL: vector<u8> = b"https://example.com/i.png";
+const DECIMALS: u8 = 6;
+const ALICE: address = @0xA;
+const BOB: address = @0xB;
 
-fun mint_with(
-    currency: &mut Currency<Fixture>,
-    treasury_cap: TreasuryCap<Fixture>,
-    description: String,
-    icon_url: String,
-    supply: u64,
-): Balance<Fixture> {
-    share::mint(
-        currency,
-        treasury_cap,
-        b"fixture",
-        b"Fixture",
-        6,
-        b"FIX".to_string(),
-        b"Fixture".to_string(),
-        description,
-        icon_url,
-        supply,
-    )
+public struct Parent has key {
+    id: UID,
 }
 
-fun mint_standard(
-    currency: &mut Currency<Fixture>,
-    treasury_cap: TreasuryCap<Fixture>,
-): Balance<Fixture> {
-    mint_with(currency, treasury_cap, b"".to_string(), b"".to_string(), SUPPLY)
+public struct Wallet has key, store {
+    id: UID,
+    shares: Share,
 }
 
-fun mint_named(
-    currency: &mut Currency<Fixture>,
-    treasury_cap: TreasuryCap<Fixture>,
-    module_name: vector<u8>,
-    datatype_name: vector<u8>,
-): Balance<Fixture> {
-    share::mint(
-        currency,
-        treasury_cap,
-        module_name,
-        datatype_name,
-        6,
-        b"FIX".to_string(),
-        b"Fixture".to_string(),
-        b"".to_string(),
-        b"".to_string(),
-        SUPPLY,
-    )
+// === Helpers ===
+
+fun new_parent(ctx: &mut TxContext): Parent {
+    Parent { id: object::new(ctx) }
 }
 
-fun standard(
-    registry: &mut CoinRegistry,
-    ctx: &mut TxContext,
-): (Currency<Fixture>, TreasuryCap<Fixture>) {
-    locked_with(registry, 6, b"FIX", b"Fixture", b"", b"", ctx)
-}
-
-fun locked_with(
-    registry: &mut CoinRegistry,
-    decimals: u8,
-    symbol: vector<u8>,
-    name: vector<u8>,
-    description: vector<u8>,
-    icon_url: vector<u8>,
-    ctx: &mut TxContext,
-): (Currency<Fixture>, TreasuryCap<Fixture>) {
-    fixture::locked(
-        registry,
-        decimals,
-        symbol.to_string(),
-        name.to_string(),
-        description.to_string(),
-        icon_url.to_string(),
-        ctx,
-    )
-}
-
-fun mint_and_check(
-    mut currency: Currency<Fixture>,
-    treasury_cap: TreasuryCap<Fixture>,
-    supply: u64,
-    registry: CoinRegistry,
-) {
-    let shares = mint_with(&mut currency, treasury_cap, b"".to_string(), b"".to_string(), supply);
+fun configurable_split_join(supply: u64, decimals: u8, ctx: &mut TxContext) {
+    let mut parent = new_parent(ctx);
+    let (issuance, mut shares) = share::new(&mut parent.id, supply, decimals);
+    assert_eq!(issuance.supply(), supply);
+    assert_eq!(issuance.decimals(), decimals);
     assert_eq!(shares.value(), supply);
-    assert!(currency.is_supply_fixed());
-    assert_eq!(currency.total_supply(), option::some(supply));
-    destroy(shares);
-    destroy(currency);
-    destroy(registry);
+    let unit = shares.split(1);
+    assert_eq!(shares.join(unit), supply);
+    let all = shares.split(supply);
+    shares.destroy_zero();
+    assert_eq!(all.value(), issuance.supply());
+    destroy(all);
+    destroy(issuance);
+    destroy(parent);
 }
 
-// === mint ===
+// === Lifecycle ===
 
 #[test]
-fun mints_and_fixes_supply() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (currency, treasury_cap) = standard(&mut registry, ctx);
-    mint_and_check(currency, treasury_cap, SUPPLY, registry);
-}
-
-#[test]
-fun supply_of_one_accepted() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (currency, treasury_cap) = standard(&mut registry, ctx);
-    mint_and_check(currency, treasury_cap, 1, registry);
-}
-
-#[test]
-fun max_supply_accepted() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (currency, treasury_cap) = standard(&mut registry, ctx);
-    let max = 0xFFFF_FFFF_FFFF_FFFF;
-    mint_and_check(currency, treasury_cap, max, registry);
-}
-
-#[test]
-fun expected_description_and_icon_accepted() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = locked_with(
-        &mut registry,
-        6,
-        b"FIX",
-        b"Fixture",
-        b"About",
-        ICON_URL,
-        ctx,
-    );
-    let shares = mint_with(
-        &mut currency,
-        treasury_cap,
-        b"About".to_string(),
-        ICON_URL.to_string(),
-        SUPPLY,
-    );
+fun production_lifecycle_and_frozen_issuance() {
+    let mut scenario = ts::begin(ALICE);
+    let mut parent = new_parent(scenario.ctx());
+    let parent_id = object::id(&parent);
+    let expected = share::derive_address(parent_id);
+    let (issuance, shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let issuance_id = object::id(&issuance);
+    assert_eq!(object::id_address(&issuance), expected);
+    assert_eq!(shares.issuance_id(), issuance_id);
+    let events = event::events_by_type<IssuanceCreatedEvent>();
+    assert_eq!(events.length(), 1);
+    let (
+        ev_issuance_id,
+        ev_parent_id,
+        ev_supply,
+        ev_decimals,
+    ) = share::issuance_created_fields_for_testing(&events[0]);
+    assert_eq!(ev_issuance_id, issuance_id);
+    assert_eq!(ev_parent_id, parent_id);
+    assert_eq!(ev_supply, SUPPLY);
+    assert_eq!(ev_decimals, DECIMALS);
+    issuance.freeze();
+    transfer::public_transfer(Wallet { id: object::new(scenario.ctx()), shares }, ALICE);
+    transfer::share_object(parent);
+    scenario.next_tx(ALICE);
+    let frozen = scenario.take_immutable_by_id<Issuance>(issuance_id);
+    assert_eq!(object::id_address(&frozen), expected);
+    assert_eq!(frozen.parent_id(), parent_id);
+    assert_eq!(frozen.supply(), SUPPLY);
+    assert_eq!(frozen.decimals(), DECIMALS);
+    let Wallet { id, mut shares } = scenario.take_from_sender<Wallet>();
+    id.delete();
     assert_eq!(shares.value(), SUPPLY);
-    destroy(shares);
-    destroy(currency);
-    destroy(registry);
+    let gift = shares.split(500);
+    transfer::public_transfer(Wallet { id: object::new(scenario.ctx()), shares: gift }, BOB);
+    transfer::public_transfer(Wallet { id: object::new(scenario.ctx()), shares }, ALICE);
+    ts::return_immutable(frozen);
+    scenario.next_tx(BOB);
+    let wallet = scenario.take_from_sender<Wallet>();
+    assert_eq!(wallet.shares.issuance_id(), issuance_id);
+    assert_eq!(wallet.shares.value(), 500);
+    scenario.return_to_sender(wallet);
+    scenario.end();
 }
 
 #[test]
-fun mint_then_burn_is_benign() {
+fun split_join_and_zero_conserve_supply() {
     let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (currency, mut treasury_cap) = standard(&mut registry, ctx);
-    let coin = treasury_cap.mint(5, ctx);
-    treasury_cap.burn(coin);
-    mint_and_check(currency, treasury_cap, SUPPLY, registry);
+    let mut parent = new_parent(ctx);
+    let (issuance, mut shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let mut artist = shares.split(15_000);
+    let fans = artist.split(5_000);
+    assert_eq!(artist.value(), 10_000);
+    assert_eq!(fans.issuance_id(), object::id(&issuance));
+    assert_eq!(shares.join(artist), SUPPLY - 5_000);
+    assert_eq!(shares.join(fans), SUPPLY);
+    assert_eq!(shares.join(share::zero(&issuance)), SUPPLY);
+    shares.split(0).destroy_zero();
+    let all = shares.split(SUPPLY);
+    shares.destroy_zero();
+    assert_eq!(all.value(), SUPPLY);
+    destroy(all);
+    destroy(issuance);
+    destroy(parent);
+}
+
+#[test]
+fun parents_have_independent_issuances() {
+    let ctx = &mut tx_context::dummy();
+    let mut a = new_parent(ctx);
+    let mut b = new_parent(ctx);
+    let (ia, sa) = share::new(&mut a.id, SUPPLY, DECIMALS);
+    let (ib, sb) = share::new(&mut b.id, SUPPLY, DECIMALS);
+    assert!(sa.issuance_id() != sb.issuance_id());
+    assert_eq!(ia.parent_id(), object::id(&a));
+    assert_eq!(ib.parent_id(), object::id(&b));
+    assert_eq!(sa.value(), sb.value());
+    destroy(ia);
+    destroy(sa);
+    destroy(ib);
+    destroy(sb);
+    destroy(a);
+    destroy(b);
+}
+
+#[test]
+fun configurable_supply_and_decimal_boundaries() {
+    let ctx = &mut tx_context::dummy();
+    configurable_split_join(1, 0, ctx);
+    configurable_split_join(57, 8, ctx);
+    configurable_split_join(SUPPLY, DECIMALS, ctx);
+    configurable_split_join(u64::max_value!(), 255, ctx);
+}
+
+// === Aborts ===
+
+#[test, expected_failure(abort_code = derived_object::EObjectAlreadyExists)]
+fun duplicate_issuance_aborts() {
+    let ctx = &mut tx_context::dummy();
+    let mut parent = new_parent(ctx);
+    let (first, first_shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    destroy(first);
+    destroy(first_shares);
+    let (second, second_shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    destroy(second);
+    destroy(second_shares);
+    destroy(parent);
 }
 
 #[test, expected_failure(abort_code = share::EZeroSupply)]
-fun zero_supply_rejected() {
+fun zero_supply_aborts() {
     let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = standard(&mut registry, ctx);
-    destroy(mint_with(&mut currency, treasury_cap, b"".to_string(), b"".to_string(), 0));
-    abort
+    let mut parent = new_parent(ctx);
+    let (issuance, shares) = share::new(&mut parent.id, 0, DECIMALS);
+    destroy(issuance);
+    destroy(shares);
+    destroy(parent);
 }
 
-#[test, expected_failure(abort_code = share::EInvalidType)]
-fun wrong_datatype_rejected() {
+#[test, expected_failure(abort_code = share::ENotEnough)]
+fun oversplit_aborts() {
     let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = standard(&mut registry, ctx);
-    destroy(mint_named(&mut currency, treasury_cap, b"fixture", b"Other"));
-    abort
+    let mut parent = new_parent(ctx);
+    let (issuance, mut shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let invalid = shares.split(SUPPLY + 1);
+    destroy(invalid);
+    destroy(shares);
+    destroy(issuance);
+    destroy(parent);
 }
 
-#[test, expected_failure(abort_code = share::EInvalidType)]
-fun wrong_module_rejected() {
+#[test, expected_failure(abort_code = share::ENonZero)]
+fun destroy_nonzero_aborts() {
     let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = standard(&mut registry, ctx);
-    destroy(mint_named(&mut currency, treasury_cap, b"other", b"Fixture"));
-    abort
+    let mut parent = new_parent(ctx);
+    let (issuance, shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    shares.destroy_zero();
+    destroy(issuance);
+    destroy(parent);
 }
 
-#[test, expected_failure(abort_code = share::EInvalidType)]
-fun swapped_names_rejected() {
+#[test, expected_failure(abort_code = share::EIssuanceMismatch)]
+fun cross_issuance_join_aborts() {
     let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = standard(&mut registry, ctx);
-    destroy(mint_named(&mut currency, treasury_cap, b"Fixture", b"fixture"));
-    abort
+    let mut a = new_parent(ctx);
+    let mut b = new_parent(ctx);
+    let (ia, mut sa) = share::new(&mut a.id, SUPPLY, DECIMALS);
+    let (ib, sb) = share::new(&mut b.id, SUPPLY, DECIMALS);
+    sa.join(sb);
+    destroy(ia);
+    destroy(ib);
+    destroy(sa);
+    destroy(a);
+    destroy(b);
 }
 
-#[test]
-fun generic_type_never_matches() {
-    assert!(!share::is_type_for_testing<Generic<Fixture>>(b"fixture", b"Generic"));
-    assert!(share::is_type_for_testing<Fixture>(b"fixture", b"Fixture"));
-}
-
-#[test]
-fun injected_separator_never_matches() {
-    assert!(!share::is_type_for_testing<Fixture>(b"fixture::Fixture", b""));
-    assert!(!share::is_type_for_testing<Fixture>(b"", b"fixture::Fixture"));
-    assert!(!share::is_type_for_testing<Fixture>(b"fixture::fixture", b"Fixture"));
-    assert!(!share::is_type_for_testing<Fixture>(b"fixture", b"Fixture::Fixture"));
-}
-
-#[test]
-fun empty_names_never_match() {
-    assert!(!share::is_type_for_testing<Fixture>(b"", b"Fixture"));
-    assert!(!share::is_type_for_testing<Fixture>(b"fixture", b""));
-    assert!(!share::is_type_for_testing<Fixture>(b"", b""));
-}
-
-#[test]
-fun same_datatype_in_other_module_never_matches() {
-    assert!(!share::is_type_for_testing<other_fixture::Fixture>(b"fixture", b"Fixture"));
-    assert!(share::is_type_for_testing<other_fixture::Fixture>(b"other_fixture", b"Fixture"));
-    assert!(!share::is_type_for_testing<Fixture>(b"other_fixture", b"Fixture"));
-}
-
-#[test, expected_failure(abort_code = share::EMetadataNotLocked)]
-fun unlocked_metadata_rejected() {
+#[test, expected_failure(abort_code = share::EIssuanceMismatch)]
+fun cross_issuance_zero_join_aborts() {
     let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap, metadata_cap) = fixture::unlocked(&mut registry, ctx);
-    destroy(metadata_cap);
-    destroy(mint_standard(&mut currency, treasury_cap));
-    abort
-}
-
-#[test, expected_failure(abort_code = share::ERegulatedCurrency)]
-fun regulated_currency_rejected() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap, deny_cap) = fixture::regulated(&mut registry, ctx);
-    destroy(deny_cap);
-    destroy(mint_standard(&mut currency, treasury_cap));
-    abort
-}
-
-#[test, expected_failure(abort_code = share::EInvalidDecimals)]
-fun wrong_decimals_rejected() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = locked_with(
-        &mut registry,
-        9,
-        b"FIX",
-        b"Fixture",
-        b"",
-        b"",
-        ctx,
-    );
-    destroy(mint_standard(&mut currency, treasury_cap));
-    abort
-}
-
-#[test, expected_failure(abort_code = share::EInvalidName)]
-fun wrong_name_rejected() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = locked_with(
-        &mut registry,
-        6,
-        b"FIX",
-        b"Other",
-        b"",
-        b"",
-        ctx,
-    );
-    destroy(mint_standard(&mut currency, treasury_cap));
-    abort
-}
-
-#[test, expected_failure(abort_code = share::EInvalidSymbol)]
-fun wrong_symbol_rejected() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = locked_with(
-        &mut registry,
-        6,
-        b"OTHER",
-        b"Fixture",
-        b"",
-        b"",
-        ctx,
-    );
-    destroy(mint_standard(&mut currency, treasury_cap));
-    abort
-}
-
-#[test, expected_failure(abort_code = share::EInvalidDescription)]
-fun wrong_description_rejected() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = locked_with(
-        &mut registry,
-        6,
-        b"FIX",
-        b"Fixture",
-        b"About",
-        b"",
-        ctx,
-    );
-    destroy(mint_standard(&mut currency, treasury_cap));
-    abort
-}
-
-#[test, expected_failure(abort_code = share::EInvalidIconUrl)]
-fun wrong_icon_rejected() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = locked_with(
-        &mut registry,
-        6,
-        b"FIX",
-        b"Fixture",
-        b"",
-        ICON_URL,
-        ctx,
-    );
-    destroy(mint_standard(&mut currency, treasury_cap));
-    abort
-}
-
-#[test, expected_failure(abort_code = share::ETreasuryMismatch)]
-fun foreign_treasury_cap_rejected() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let mut other_registry = fixture::registry(ctx);
-    let (mut currency, treasury_cap) = standard(&mut registry, ctx);
-    let (other_currency, other_treasury_cap) = standard(&mut other_registry, ctx);
-    destroy(other_currency);
-    destroy(other_registry);
-    destroy(treasury_cap);
-    destroy(mint_standard(&mut currency, other_treasury_cap));
-    abort
-}
-
-#[test, expected_failure(abort_code = share::ENotZeroSupply)]
-fun minted_currency_rejected() {
-    let ctx = &mut tx_context::dummy();
-    let mut registry = fixture::registry(ctx);
-    let (mut currency, mut treasury_cap) = standard(&mut registry, ctx);
-    destroy(treasury_cap.mint_balance(1));
-    destroy(mint_standard(&mut currency, treasury_cap));
-    abort
+    let mut a = new_parent(ctx);
+    let mut b = new_parent(ctx);
+    let (ia, mut sa) = share::new(&mut a.id, SUPPLY, DECIMALS);
+    let (ib, sb) = share::new(&mut b.id, SUPPLY, DECIMALS);
+    sa.join(share::zero(&ib));
+    destroy(ia);
+    destroy(ib);
+    destroy(sa);
+    destroy(sb);
+    destroy(a);
+    destroy(b);
 }
