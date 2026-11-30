@@ -4,7 +4,7 @@
 #[test_only]
 module share::share_tests;
 
-use share::share::{Self, Issuance, IssuanceCreatedEvent, Share};
+use share::{issuance::{Self, Issuance, IssuanceCreatedEvent}, share::{Self, Share}};
 use std::{u64, unit_test::{assert_eq, destroy}};
 use sui::{derived_object, event, test_scenario as ts};
 
@@ -30,7 +30,7 @@ fun new_parent(ctx: &mut TxContext): Parent {
 
 fun configurable_split_join(supply: u64, decimals: u8, ctx: &mut TxContext) {
     let mut parent = new_parent(ctx);
-    let (issuance, mut shares) = share::new(&mut parent.id, supply, decimals);
+    let (issuance, mut shares) = issuance::new(&mut parent.id, supply, decimals);
     assert_eq!(issuance.supply(), supply);
     assert_eq!(issuance.decimals(), decimals);
     assert_eq!(shares.value(), supply);
@@ -51,8 +51,8 @@ fun production_lifecycle_and_frozen_issuance() {
     let mut scenario = ts::begin(ALICE);
     let mut parent = new_parent(scenario.ctx());
     let parent_id = object::id(&parent);
-    let expected = share::derive_address(parent_id);
-    let (issuance, shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let expected = issuance::derive_address(parent_id);
+    let (issuance, shares) = issuance::new(&mut parent.id, SUPPLY, DECIMALS);
     let issuance_id = object::id(&issuance);
     assert_eq!(object::id_address(&issuance), expected);
     assert_eq!(shares.issuance_id(), issuance_id);
@@ -63,7 +63,7 @@ fun production_lifecycle_and_frozen_issuance() {
         ev_parent_id,
         ev_supply,
         ev_decimals,
-    ) = share::issuance_created_fields_for_testing(&events[0]);
+    ) = issuance::issuance_created_fields_for_testing(&events[0]);
     assert_eq!(ev_issuance_id, issuance_id);
     assert_eq!(ev_parent_id, parent_id);
     assert_eq!(ev_supply, SUPPLY);
@@ -96,14 +96,16 @@ fun production_lifecycle_and_frozen_issuance() {
 fun split_join_and_zero_conserve_supply() {
     let ctx = &mut tx_context::dummy();
     let mut parent = new_parent(ctx);
-    let (issuance, mut shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let (issuance, mut shares) = issuance::new(&mut parent.id, SUPPLY, DECIMALS);
+    let issuance_id = object::id(&issuance);
     let mut artist = shares.split(15_000);
     let fans = artist.split(5_000);
     assert_eq!(artist.value(), 10_000);
-    assert_eq!(fans.issuance_id(), object::id(&issuance));
+    assert_eq!(fans.issuance_id(), issuance_id);
     assert_eq!(shares.join(artist), SUPPLY - 5_000);
     assert_eq!(shares.join(fans), SUPPLY);
-    assert_eq!(shares.join(share::zero(&issuance)), SUPPLY);
+    assert_eq!(shares.join(issuance.zero()), SUPPLY);
+    assert_eq!(shares.join(share::zero(issuance_id)), SUPPLY);
     shares.split(0).destroy_zero();
     let all = shares.split(SUPPLY);
     shares.destroy_zero();
@@ -118,8 +120,8 @@ fun parents_have_independent_issuances() {
     let ctx = &mut tx_context::dummy();
     let mut a = new_parent(ctx);
     let mut b = new_parent(ctx);
-    let (ia, sa) = share::new(&mut a.id, SUPPLY, DECIMALS);
-    let (ib, sb) = share::new(&mut b.id, SUPPLY, DECIMALS);
+    let (ia, sa) = issuance::new(&mut a.id, SUPPLY, DECIMALS);
+    let (ib, sb) = issuance::new(&mut b.id, SUPPLY, DECIMALS);
     assert!(sa.issuance_id() != sb.issuance_id());
     assert_eq!(ia.parent_id(), object::id(&a));
     assert_eq!(ib.parent_id(), object::id(&b));
@@ -147,20 +149,20 @@ fun configurable_supply_and_decimal_boundaries() {
 fun duplicate_issuance_aborts() {
     let ctx = &mut tx_context::dummy();
     let mut parent = new_parent(ctx);
-    let (first, first_shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let (first, first_shares) = issuance::new(&mut parent.id, SUPPLY, DECIMALS);
     destroy(first);
     destroy(first_shares);
-    let (second, second_shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let (second, second_shares) = issuance::new(&mut parent.id, SUPPLY, DECIMALS);
     destroy(second);
     destroy(second_shares);
     destroy(parent);
 }
 
-#[test, expected_failure(abort_code = share::EZeroSupply)]
+#[test, expected_failure(abort_code = issuance::EZeroSupply)]
 fun zero_supply_aborts() {
     let ctx = &mut tx_context::dummy();
     let mut parent = new_parent(ctx);
-    let (issuance, shares) = share::new(&mut parent.id, 0, DECIMALS);
+    let (issuance, shares) = issuance::new(&mut parent.id, 0, DECIMALS);
     destroy(issuance);
     destroy(shares);
     destroy(parent);
@@ -170,7 +172,7 @@ fun zero_supply_aborts() {
 fun oversplit_aborts() {
     let ctx = &mut tx_context::dummy();
     let mut parent = new_parent(ctx);
-    let (issuance, mut shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let (issuance, mut shares) = issuance::new(&mut parent.id, SUPPLY, DECIMALS);
     let invalid = shares.split(SUPPLY + 1);
     destroy(invalid);
     destroy(shares);
@@ -182,7 +184,7 @@ fun oversplit_aborts() {
 fun destroy_nonzero_aborts() {
     let ctx = &mut tx_context::dummy();
     let mut parent = new_parent(ctx);
-    let (issuance, shares) = share::new(&mut parent.id, SUPPLY, DECIMALS);
+    let (issuance, shares) = issuance::new(&mut parent.id, SUPPLY, DECIMALS);
     shares.destroy_zero();
     destroy(issuance);
     destroy(parent);
@@ -193,8 +195,8 @@ fun cross_issuance_join_aborts() {
     let ctx = &mut tx_context::dummy();
     let mut a = new_parent(ctx);
     let mut b = new_parent(ctx);
-    let (ia, mut sa) = share::new(&mut a.id, SUPPLY, DECIMALS);
-    let (ib, sb) = share::new(&mut b.id, SUPPLY, DECIMALS);
+    let (ia, mut sa) = issuance::new(&mut a.id, SUPPLY, DECIMALS);
+    let (ib, sb) = issuance::new(&mut b.id, SUPPLY, DECIMALS);
     sa.join(sb);
     destroy(ia);
     destroy(ib);
@@ -208,9 +210,9 @@ fun cross_issuance_zero_join_aborts() {
     let ctx = &mut tx_context::dummy();
     let mut a = new_parent(ctx);
     let mut b = new_parent(ctx);
-    let (ia, mut sa) = share::new(&mut a.id, SUPPLY, DECIMALS);
-    let (ib, sb) = share::new(&mut b.id, SUPPLY, DECIMALS);
-    sa.join(share::zero(&ib));
+    let (ia, mut sa) = issuance::new(&mut a.id, SUPPLY, DECIMALS);
+    let (ib, sb) = issuance::new(&mut b.id, SUPPLY, DECIMALS);
+    sa.join(ib.zero());
     destroy(ia);
     destroy(ib);
     destroy(sa);
